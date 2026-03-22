@@ -224,6 +224,28 @@ fn apply_merge(corpus: &mut Vec<Vec<u16>>, a: u16, b: u16, new_tok: u16) {
     }
 }
 
+/// Recursively expand a token to a human-readable string showing its constituent keys.
+///
+/// Base tokens (0-24) expand to their key name ("S-", "-T", etc.).
+/// Special tokens expand to a short label ("SEP", "BOS", "EOS", "FORCE").
+/// Merged tokens expand recursively as "(left right)", showing how the token was built.
+fn expand_token(tok: u16, merges: &[(u16, u16)]) -> String {
+    if (tok as usize) < KEY_NAMES.len() {
+        return KEY_NAMES[tok as usize].to_string();
+    }
+    match tok {
+        TOK_SEP   => "/".to_string(),
+        TOK_BOS   => "BOS".to_string(),
+        TOK_EOS   => "EOS".to_string(),
+        TOK_FORCE => "FORCE".to_string(),
+        _ => {
+            let idx = (tok - TOK_BASE) as usize;
+            let (a, b) = merges[idx];
+            format!("({} {})", expand_token(a, merges), expand_token(b, merges))
+        }
+    }
+}
+
 fn cmd_train(corpus_path: &PathBuf, max_merges: usize) -> Result<()> {
     let mut corpus = read_corpus(corpus_path)?;
 
@@ -239,6 +261,7 @@ fn cmd_train(corpus_path: &PathBuf, max_merges: usize) -> Result<()> {
     println!("# BPE merge table: line N (0-indexed) defines token {}", TOK_BASE);
     println!("# Format: a b  ->  token (N + {})", TOK_BASE);
 
+    let mut merges: Vec<(u16, u16)> = Vec::new();
     let mut next_tok = TOK_BASE;
 
     for merge_idx in 0..max_merges {
@@ -253,11 +276,16 @@ fn cmd_train(corpus_path: &PathBuf, max_merges: usize) -> Result<()> {
         }
 
         eprintln!(
-            "Merge {}: ({}, {}) -> {} [freq={}]",
-            merge_idx, a, b, next_tok, freq
+            "Merge {}: ({} {}) -> {} [freq={}]",
+            merge_idx,
+            expand_token(a, &merges),
+            expand_token(b, &merges),
+            next_tok,
+            freq
         );
         println!("{} {}", a, b);
 
+        merges.push((a, b));
         apply_merge(&mut corpus, a, b, next_tok);
         next_tok += 1;
     }
