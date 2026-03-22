@@ -64,29 +64,37 @@ strategy if statistics reveal unexpected structure.
 
 ---
 
-## Phase 2: Tokenization Experiments
+## Phase 2: Tokenization — DECIDED AND IMPLEMENTED
 
-Determine the best representation of steno input for a model.
+### Steno token assignments (fixed)
+- Tokens 0–24: the 25 steno keys in bit order, high bit (bit 24 = `#`) to low (bit 0 = `-Z`):
+  `# ^ + S- T- K- P- W- H- R- A- O- * -E -U -F -R -P -B -L -G -T -S -D -Z`
+- Token 25: stroke separator `/`
+- Token 26: BOS (beginning of sequence)
+- Token 27: EOS (end of sequence)
+- Token 28: force-translate (reserved for future use)
+- Tokens 29+: BPE merges learned from the corpus
 
-### 2a: Stroke-level tokenization
-- Treat each `/`-separated stroke as an atomic token
-- Build vocabulary from corpus: unique strokes + special tokens (BOS, EOS, UNK)
-- Measure vocabulary size and coverage
+### BPE over steno keys — IMPLEMENTED (`steno-tok train`)
+- Start from the 25 atomic key tokens; BPE merges start at token 29
+- Pair counting skips across boundary tokens (SEP, BOS, EOS, FORCE) — no cross-entry merges
+- Recalculate pair counts from scratch each iteration (fast enough: ~200k tokens, sub-second)
+- First merges discovered are real steno structure: PH (token 29, freq 9974), -EU (30),
+  -FP (31), AO (32), then PH-FP (33, the period brief) — the algorithm finds theory structure
+- Training log shows recursive expansion: `Merge 4: ((P- H-) (-F -P)) -> 33 [freq=6031]`
+- Corpus: 10,660 entries, 283,962 tokens; 64 merges reduces to 64.1% of original size
 
-### 2b: BPE on steno strings
-- Represent steno as strings (e.g., `STPH-BG`) with `/` as stroke separator
-- Train BPE on the stroke-string corpus
-- Inspect what subword units emerge: does it discover TPHAESZ (-ness), -BGS, TKPW-, etc.?
-- Compare vocabulary sizes and coverage with stroke-level tokenization
+### Rationale for key-level BPE over stroke-level tokens
+- Key-level generalizes to completely novel stroke combinations (proper nouns, novel words)
+- Stroke-level tokenization would have poor or zero coverage of unseen strokes
+- The 25-key atom set has no unknown tokens — every possible steno input is representable
+- BPE discovers real phonetic clusters (PH, AO, -FP, TK, PW, etc.) as compound tokens
 
-### 2c: Key-decomposition tokenization
-- Decompose each stroke into its constituent keys (left consonants, vowels, right consonants)
-- This makes phonetic structure explicit at the cost of longer sequences
-- May generalize better to completely unseen stroke combinations (proper nouns)
-
-### Decision point
-Choose a primary tokenization strategy for Phase 3. Stroke-level with BPE is the likely
-starting point; key-decomposition is the fallback if generalization to novel strokes is poor.
+### English tokenization (to be built — Phase 3 prerequisite)
+- Separate BPE vocabulary, independent of the steno vocabulary
+- Built from the English text side of the aligned training corpus
+- Common outputs (" the", " and", period brief text) become single tokens quickly
+- Starting point: characters as atoms; build up from there
 
 ---
 
@@ -94,34 +102,96 @@ starting point; key-decomposition is the fallback if generalization to novel str
 
 Build the decoding model first — it has cleaner training signal and is the primary use case.
 
+### Architecture decision: sequence labeling, not seq2seq
+
+The standard encoder-decoder with cross-attention is **not** the right architecture here.
+Key insight: the NFA already provides exact per-stroke alignment. Every stroke always produces
+a concrete `(delete_count, text)` event — there is no "nothing" output and no alignment
+ambiguity to solve. This makes the problem fundamentally different from speech recognition
+or machine translation, where alignment must be learned.
+
+**Why not RNN-Transducer**: RNN-T is designed for long audio input (~500–1000 frames per
+sentence) mapped to short output (~20–30 subword tokens), ratio ~20:1. The blank token
+handles the many input frames that produce no output. For steno, input and output lengths
+are roughly 1:1; every stroke produces output; alignment is given. RNN-T solves a problem
+we don't have.
+
+**Target architecture: causal encoder + per-position output head**
+- A causal (left-to-right attention only) transformer encoder over steno BPE tokens
+- Causal attention ensures streaming: each stroke's output depends only on current and
+  prior strokes, never future ones
+- For each stroke position, a structured output head produces:
+  - `delete_count`: classification over small integers (0–N)
+  - `english_tokens`: a short autoregressive decoder generating English BPE tokens until
+    a stop token; usually 1–3 tokens per stroke
+- No cross-attention, no decoder attending to encoder — simpler than full seq2seq
+
+**Speculative output**: the model always produces output immediately (no lookahead wait).
+Waiting until disambiguation was tried with the NFA and was too slow in practice (often
+2–5 strokes behind). The model emits its best guess and corrects via delete_count, matching
+how the NFA works and what a keyboard user expects.
+
+**Embedding dimensions**: start small — `d_model` of 64–128 is likely sufficient. Steno
+has low entropy per token (highly structured, small alphabet). The embedding table at
+200 tokens × 64 floats is negligible. Scale up only if quality demands it.
+
+**ML framework**: PyTorch with CUDA. PyTorch is the dominant research framework and has
+native CUDA support (`.to('cuda')` moves tensors/models transparently). On-device
+deployment is a future concern; address if/when needed.
+
+**Context window**: the practical steno context is short. The longest Phoenix dictionary
+entries are 8 strokes, but multi-stroke entries that matter in practice are 2–4 strokes.
+A window of 8–16 steno tokens (fewer after BPE merging) is almost certainly sufficient.
+Use KV-cache with hard truncation for streaming: cache key/value pairs for in-window
+tokens, discard on slide, only compute new tokens on each step.
+
+### Training signal: NFA-aligned corpus
+
+Run the NFA over the exercise corpus to produce a fully-aligned parallel dataset:
+- For each stroke in sequence: `(stroke_token_sequence, delete_count, english_text)`
+- This is ground-truth alignment with no ambiguity — the NFA solved alignment already
+- English text → tokenize with English BPE to get `english_token_sequence`
+- This is cleaner training signal than raw (steno, english) pairs without alignment
+
 ### 3a: Baseline: dictionary lookup only
-- Establish a baseline accuracy using the existing dictionary on the held-out test set
-- Measure untranslate rate, error rate on the validation examples
-- This is the floor the model needs to beat on known words and the ceiling to aspire to
+- Establish baseline accuracy using the existing NFA on the held-out test set
+- Measure untranslate rate, error rate on validation examples
+- This is the floor the model must beat on known words and the ceiling to aspire to
 
-### 3b: Small seq2seq model
-- Architecture: encoder-decoder transformer with cross-attention
-  - Encoder input: tokenized steno sequence
-  - Decoder output: English word tokens (or character tokens — TBD)
-  - Start small: 2-4 layers, 128-256 hidden dimensions
-- Training data: exercise corpus (and optionally the full dictionary as additional signal)
-- Evaluate on held-out test set: exact match, word error rate, character error rate
-- Probe specifically on the failure cases identified in Phase 1b
+### 3b: Build English tokenizer
+- BPE over the English output side of the aligned corpus
+- Inspect: do common steno outputs (" the", " and", punctuation text) become single tokens?
+- Decide vocabulary size (likely 256–1024 for the exercise corpus scale)
 
-### 3c: Probe generalization
-- Test on proper nouns not in the training set (construct test cases)
-- Test on novel word constructions (plausible but unseen stroke combinations)
-- Measure: does the model produce phonetically reasonable output even when wrong?
+### 3c: Initial model
+- Implement causal encoder + structured output head as described above
+- Start small: 2–4 layers, d_model=64 or 128
+- Train on NFA-aligned exercise corpus
+- Evaluate: exact match on held-out set, delete_count accuracy, English token accuracy
 
-### 3d: Hybrid: model + dictionary
-- Define a confidence threshold or fallback mechanism
-- When the model's output matches the dictionary, use the dictionary (exact, reliable)
-- When the stroke sequence is unknown to the dictionary, use the model
-- Measure: what fraction of real-world inputs fall into each category?
+### 3d: Probe generalization
+- Test on proper nouns not in training set (construct test cases from novel strokes)
+- Test on novel stroke combinations: does the model produce phonetically plausible output?
+- Measure whether BPE merge structure helps generalize (compound tokens like PH, AO)
+
+### 3e: Hybrid: model + dictionary
+- When the stroke sequence is known to the dictionary, use the dictionary (exact, reliable)
+- When unknown, fall back to the model
+- Measure what fraction of real-world novel input falls to the model
 
 ### Decision point
-Evaluate whether the model meaningfully improves on failure cases before investing in
-English→Steno.
+Evaluate whether the model meaningfully improves on novel/failure cases before investing
+in English→Steno.
+
+### Side application: dictionary cleanup
+A trained model assigns a perplexity to every dictionary entry — how surprising is this
+mapping given everything else the model learned? High-perplexity entries are candidates
+for review:
+- Theory inconsistencies (e.g., "penny-wise" entry built on an older theory)
+- Number-bar entries irrelevant to this user's writing style
+- Roman numeral entries using an archaic stroke pattern (e.g., ROEPL/ROEPL/1#/0#/0#/0#)
+- Entries unreachable under the NFA's greedy match (dominated by shorter prefixes)
+Pruning the Phoenix dictionary benefits RP2040 flash usage and training data quality.
 
 ---
 
@@ -200,10 +270,17 @@ Shape the final system based on what we learned.
 
 ## Open Questions (to revisit as we go)
 
-1. **Tokenization**: whole strokes vs. BPE vs. key-decomposition — to be settled in Phase 2
+1. **Tokenization**: SETTLED — key-level BPE, tokens 0–28 fixed, merges from 29
 2. **One model or two**: start with two separate models; revisit shared encoder if useful
 3. **Punctuation/symbol strokes**: keep out of model (handled by explicit code) for now
 4. **Training data augmentation**: can the full 160k-entry dictionary augment the 10k
    exercises without introducing too much noise from ambiguous entries?
-5. **Output token space for English**: word-level tokens (smaller sequence, limited vocab)
-   vs. character-level (handles any word, longer sequences) vs. BPE on English side
+5. **Output token space for English**: SETTLED — BPE on English side, built from the
+   output text of the NFA-aligned corpus; vocabulary size TBD (likely 256–1024)
+6. **How many steno BPE tokens**: unclear; run training to natural stopping point (no pair
+   frequency > 1) and inspect — the right number is wherever the merges stop finding
+   meaningful steno structure and start merging noise
+7. **Context window size**: likely 8–16 steno tokens sufficient; verify empirically during
+   Phase 3 by measuring whether accuracy improves with longer windows
+8. **Delete count range**: what is the maximum delete_count seen in NFA-aligned corpus?
+   Determines the classification head size; likely small (< 20 characters)
