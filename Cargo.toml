@@ -1,0 +1,17 @@
+[package]
+name = "steno-tok"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "steno-tok"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.0", features = ["derive"] }
+
+[dependencies.bbq-steno]
+version = "0.1.0"
+path = "../bbq-steno"
+features = ["std"]
