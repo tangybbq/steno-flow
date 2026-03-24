@@ -16,7 +16,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use bbq_steno::Stroke;
+use bbq_steno::dict::{Action, Dict, Lookup};
+use bbq_steno::memdict::MemDict;
+use bbq_steno::{Replacement, Stroke};
 use clap::{Parser, Subcommand};
 
 mod exercises;
@@ -93,6 +95,14 @@ enum Cmd {
         /// Maximum number of BPE merges to learn
         #[arg(short, long, default_value = "256")]
         max_merges: usize,
+    },
+    /// Decode exercises: look up strokes through the dictionary and print word groupings
+    Decode {
+        /// Directory containing exercise files
+        dir: PathBuf,
+        /// Path to the binary dictionary
+        #[arg(long, default_value = "../bbq-tool/full.bin")]
+        dict: String,
     },
 }
 
@@ -260,10 +270,92 @@ fn cmd_train(corpus_path: &PathBuf, max_merges: usize) -> Result<()> {
     Ok(())
 }
 
+/// Load a binary `.bin` dictionary, leaking its backing buffer so the returned
+/// `Vec<Dict>` has a `'static` lifetime as required by `MemDict`.
+fn load_dict(path: &str) -> Result<Vec<Dict>> {
+    let data = fs::read(path)
+        .with_context(|| format!("reading dictionary {path}"))?;
+    let data: &'static [u8] = data.leak();
+    let dicts = unsafe { MemDict::from_raw_ptr(data.as_ptr()) };
+    Ok(dicts)
+}
+
+/// Feed `strokes` through a fresh `Lookup` and return the decoded words as
+/// `(strokes_for_word, replacements)` pairs.
+///
+/// Word boundaries are determined by two rules applied after collecting all
+/// (Stroke, Action) pairs:
+///
+/// 1. When an `Action::Add` has `strokes > 1`, it consumed that many strokes
+///    total — the preceding `strokes - 1` groups are merged into the current one.
+/// 2. After grouping, any group whose replacement vec starts with
+///    `Replacement::DeleteSpace` is merged into the preceding group, because
+///    it attaches to the preceding word rather than starting a new one.
+fn decode_entry(strokes: &[Stroke], dicts: &[Dict]) -> Vec<(Vec<Stroke>, Vec<Replacement>)> {
+    let mut lookup = Lookup::new(dicts.to_vec());
+
+    // Build effective groups, merging multi-stroke matches as we go.
+    let mut groups: Vec<(Vec<Stroke>, Vec<Replacement>)> = Vec::new();
+    for &stroke in strokes {
+        match lookup.add(stroke) {
+            Action::Undo => {
+                groups.pop();
+            }
+            Action::Add { text, strokes: count } => {
+                // This action consumed `count` strokes. Drain the last count-1
+                // groups and collect their strokes to merge with the current one.
+                let merge_from = groups.len().saturating_sub(count - 1);
+                let merged: Vec<Stroke> = groups
+                    .drain(merge_from..)
+                    .flat_map(|(ss, _)| ss)
+                    .collect();
+                let mut word_strokes = merged;
+                word_strokes.push(stroke);
+                groups.push((word_strokes, text));
+            }
+        }
+    }
+
+    // Merge groups that start with DeleteSpace into the preceding group.
+    let mut words: Vec<(Vec<Stroke>, Vec<Replacement>)> = Vec::new();
+    for (word_strokes, text) in groups {
+        let attach = matches!(text.first(), Some(Replacement::DeleteSpace));
+        if attach && !words.is_empty() {
+            let prev = words.last_mut().unwrap();
+            prev.0.extend(word_strokes);
+            prev.1.extend(text);
+        } else {
+            words.push((word_strokes, text));
+        }
+    }
+
+    words
+}
+
+fn cmd_decode(dir: &PathBuf, dict_path: &str) -> Result<()> {
+    let dicts = load_dict(dict_path)?;
+    let reader = ExerciseReader::new(dir)?;
+
+    for (strokes, _translation) in reader {
+        let words = decode_entry(&strokes, &dicts);
+        for (word_strokes, replacements) in words {
+            let stroke_str = word_strokes
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            println!("{}\t{:?}", stroke_str, replacements);
+        }
+    }
+
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     match &args.cmd {
         Cmd::Encode { dir } => cmd_encode(dir),
         Cmd::Train { corpus, max_merges } => cmd_train(corpus, *max_merges),
+        Cmd::Decode { dir, dict } => cmd_decode(dir, dict),
     }
 }
