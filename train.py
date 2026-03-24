@@ -31,7 +31,8 @@ dict_path           = "../bbq-tool/full.bin"
 context_len         = 256        # tokens per training sequence
 sequences_per_epoch = 10_000     # sequences generated per epoch
 
-d_word        = 64
+d_word        = 128
+d_state       = 64
 BOST          = 281   # Beginning of stroke — end-of-output signal during inference
 EOST          = 282   # End of stroke — start-of-output signal
 IGNORE_IDX    = -1
@@ -187,19 +188,21 @@ def collate(batch):
 
 # --- Model ---
 class StenoModel(nn.Module):
-    def __init__(self, num_tokens: int, d_word: int):
+    def __init__(self, num_tokens: int, d_word: int, d_state: int = 16):
         super().__init__()
         self.embed   = nn.Embedding(num_tokens, d_word)
-        self.mamba   = MambaLayer(d_model=d_word)
+        self.mamba1  = MambaLayer(d_model=d_word, d_state=d_state)
+        self.mamba2  = MambaLayer(d_model=d_word, d_state=d_state)
         self.unembed = nn.Linear(d_word, num_tokens, bias=False)
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         x = self.embed(tokens)    # (B, L, d_word)
-        x = self.mamba(x)         # (B, L, d_word)
+        x = self.mamba1(x)        # (B, L, d_word)
+        x = self.mamba2(x)        # (B, L, d_word)
         return self.unembed(x)    # (B, L, num_tokens)
 
 
-model     = StenoModel(num_tokens, d_word).to(device)
+model     = StenoModel(num_tokens, d_word, d_state).to(device)
 optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
 log2      = torch.log(torch.tensor(2.0, device=device))
 print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
@@ -208,7 +211,7 @@ print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
 def save_checkpoint():
     torch.save({
         "model_state": model.state_dict(),
-        "config": {"num_tokens": num_tokens, "d_word": d_word},
+        "config": {"num_tokens": num_tokens, "d_word": d_word, "d_state": d_state},
     }, checkpoint_path)
 
 

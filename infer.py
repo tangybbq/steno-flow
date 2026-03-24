@@ -51,15 +51,17 @@ except ImportError:
 
 
 class StenoModel(nn.Module):
-    def __init__(self, num_tokens: int, d_word: int):
+    def __init__(self, num_tokens: int, d_word: int, d_state: int = 16):
         super().__init__()
         self.embed   = nn.Embedding(num_tokens, d_word)
-        self.mamba   = MambaLayer(d_model=d_word)
+        self.mamba1  = MambaLayer(d_model=d_word, d_state=d_state)
+        self.mamba2  = MambaLayer(d_model=d_word, d_state=d_state)
         self.unembed = nn.Linear(d_word, num_tokens, bias=False)
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         x = self.embed(tokens)
-        x = self.mamba(x)
+        x = self.mamba1(x)
+        x = self.mamba2(x)
         return self.unembed(x)
 
 
@@ -167,10 +169,19 @@ def main():
 
     ckpt   = torch.load(args.checkpoint, map_location=device, weights_only=True)
     config = ckpt["config"]
-    model  = StenoModel(config["num_tokens"], config["d_word"]).to(device)
+    model  = StenoModel(config["num_tokens"], config["d_word"], config.get("d_state", 16)).to(device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
     print(f"Loaded checkpoint ({config})\n")
+
+    def flush_same(same_run: list[int]) -> None:
+        if not same_run:
+            return
+        if len(same_run) == 1:
+            print(f"  turn {same_run[0]}: (same)")
+        else:
+            print(f"  turns {same_run[0]}-{same_run[-1]}: (same)")
+        same_run.clear()
 
     seqs = load_sequences(args.input)
     for i, seq in enumerate(seqs[: args.count]):
@@ -179,23 +190,32 @@ def main():
             continue
 
         print(f"--- sequence {i + 1} ({len(turns)} turn(s)) ---")
-        context = []
+        context  = []
+        same_run: list[int] = []
         for t_idx, (inp, expected) in enumerate(turns):
+            turn_num = t_idx + 1
             context.extend(inp)
             predicted = generate(model, context, device)
+            # Teacher-force the ground-truth output into the context.
+            context.extend(expected)
 
-            print(f"  turn {t_idx + 1}:")
+            if predicted == expected:
+                same_run.append(turn_num)
+                continue
+
+            # This turn differs — flush the accumulated same run, then show the diff.
+            flush_same(same_run)
+            print(f"  turn {turn_num}:")
             print(f"    input:     {decode_display(inp,       decoder_cmd)}")
             print(f"    expected:  {decode_display(expected,  decoder_cmd)}")
             print(f"    predicted: {decode_display(predicted, decoder_cmd)}")
 
-            # Teacher-force the ground-truth output into the context.
-            context.extend(expected)
-
-            # If BOST wasn't reached, the model is lost — stop this sequence.
+            # If BOST wasn't reached the model is lost — stop this sequence.
             if not predicted or predicted[-1] != BOST:
                 print(f"    (did not reach BOST within {MAX_GEN} steps, stopping)")
                 break
+
+        flush_same(same_run)
         print()
 
 
