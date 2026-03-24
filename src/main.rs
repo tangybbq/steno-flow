@@ -30,7 +30,9 @@ use bbq_steno::memdict::MemDict;
 use bbq_steno::{Replacement, Stroke};
 use clap::{Parser, Subcommand};
 
+mod bpe;
 mod exercises;
+use bpe::BPE;
 use exercises::ExerciseReader;
 
 pub const TOK_STENO_BASE: u16 = 256; // first steno key token; key i → 256+i (25 keys: 256–280)
@@ -80,18 +82,26 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Encode exercise files to a numeric token corpus (one entry per line)
-    Encode {
+    /// Build a BPE merge table from an exercise corpus directory
+    BuildBpe {
         /// Directory containing exercise files
         dir: PathBuf,
+        /// Output file for the BPE merge table
+        output: PathBuf,
+        /// Path to the binary dictionary
+        #[arg(long, default_value = "../bbq-tool/full.bin")]
+        dict: String,
+        /// Maximum number of BPE merges to learn
+        #[arg(short, long, default_value = "256")]
+        max_merges: u16,
     },
-    /// Learn BPE merge rules from an encoded corpus
+    /// Learn BPE merge rules from an encoded corpus (outputs merge table to stdout)
     Train {
-        /// Encoded corpus file (output of `encode`)
+        /// Encoded corpus file (space-separated token integers, one entry per line)
         corpus: PathBuf,
         /// Maximum number of BPE merges to learn
         #[arg(short, long, default_value = "256")]
-        max_merges: usize,
+        max_merges: u16,
     },
     /// Decode exercises: look up strokes through the dictionary and print word groupings
     Decode {
@@ -103,25 +113,14 @@ enum Cmd {
     },
 }
 
-fn cmd_encode(_dir: &PathBuf) -> Result<()> {
-    eprintln!("encode: not yet implemented with the new token format");
-    Ok(())
-}
-
-/// Returns true for tokens that must not participate in a BPE merge.
-/// BOST and EOST are the stroke delimiters; merges must not cross them.
-fn is_boundary(t: u16) -> bool {
-    t == TOK_BOST || t == TOK_EOST
-}
-
-/// Read an encoded corpus into one Vec<u16> per line, parsing space-separated integers.
+/// Read an encoded corpus (space-separated token integers, one entry per line).
 fn read_corpus(path: &PathBuf) -> Result<Vec<Vec<u16>>> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("reading corpus {}", path.display()))?;
     let mut entries = Vec::new();
     for line in content.lines() {
         let line = line.trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let tokens: Vec<u16> = line
@@ -133,113 +132,64 @@ fn read_corpus(path: &PathBuf) -> Result<Vec<Vec<u16>>> {
     Ok(entries)
 }
 
-/// Count adjacent pairs in the corpus, skipping any pair where either token is a boundary.
-fn count_pairs(corpus: &[Vec<u16>]) -> std::collections::HashMap<(u16, u16), usize> {
-    let mut counts = std::collections::HashMap::new();
-    for entry in corpus {
-        for pair in entry.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if !is_boundary(a) && !is_boundary(b) {
-                *counts.entry((a, b)).or_insert(0) += 1;
+fn cmd_build_bpe(
+    dir: &PathBuf,
+    dict_path: &str,
+    output: &PathBuf,
+    max_merges: u16,
+) -> Result<()> {
+    let dicts = load_dict(dict_path)?;
+    let reader = ExerciseReader::new(dir)?;
+
+    let mut corpus: Vec<u16> = Vec::new();
+    let mut num_entries = 0usize;
+
+    for (strokes, _translation) in reader {
+        let words = decode_entry(&strokes, &dicts);
+        for word in &words {
+            for st in word {
+                corpus.extend(st.to_tokens());
             }
         }
+        num_entries += 1;
     }
-    counts
-}
 
-/// Replace all non-overlapping occurrences of (a, b) in the corpus with `new_tok`.
-fn apply_merge(corpus: &mut Vec<Vec<u16>>, a: u16, b: u16, new_tok: u16) {
-    for entry in corpus.iter_mut() {
-        let mut out = Vec::with_capacity(entry.len());
-        let mut i = 0;
-        while i < entry.len() {
-            if i + 1 < entry.len() && entry[i] == a && entry[i + 1] == b {
-                out.push(new_tok);
-                i += 2;
-            } else {
-                out.push(entry[i]);
-                i += 1;
-            }
-        }
-        *entry = out;
-    }
-}
-
-/// Recursively expand a token to a human-readable string.
-///
-/// Steno key tokens (256–280) expand to their key name ("S-", "-T", etc.).
-/// Structural tokens expand to a short label ("BOST", "EOST", "DEL_n").
-/// Merged tokens expand recursively as "(left right)".
-fn expand_token(tok: u16, merges: &[(u16, u16)]) -> String {
-    if tok >= TOK_STENO_BASE && (tok as usize) < (TOK_STENO_BASE as usize + KEY_NAMES.len()) {
-        return KEY_NAMES[(tok - TOK_STENO_BASE) as usize].to_string();
-    }
-    match tok {
-        TOK_BOST => "BOST".to_string(),
-        TOK_EOST => "EOST".to_string(),
-        t if t >= TOK_DEL_0 && t < TOK_DEL_10 => format!("DEL_{}", t - TOK_DEL_0),
-        t if t >= TOK_DEL_10 && t < TOK_BPE_BASE => {
-            format!("DEL_{}", (t - TOK_DEL_10 + 1) * 10)
-        }
-        _ => {
-            let idx = (tok - TOK_BPE_BASE) as usize;
-            let (a, b) = merges[idx];
-            format!("({} {})", expand_token(a, merges), expand_token(b, merges))
-        }
-    }
-}
-
-fn cmd_train(corpus_path: &PathBuf, max_merges: usize) -> Result<()> {
-    let mut corpus = read_corpus(corpus_path)?;
-
-    let total_tokens: usize = corpus.iter().map(|e| e.len()).sum();
     eprintln!(
-        "Loaded {} entries, {} tokens",
-        corpus.len(),
-        total_tokens
+        "Loaded {} exercise entries, {} tokens total",
+        num_entries,
+        corpus.len()
     );
 
-    // Print a header so the merge file is self-documenting.
-    // Each line: `a b` — the pair merged to produce token (302 + line_index).
-    println!("# BPE merge table: line N (0-indexed) defines token {}", TOK_BPE_BASE);
-    println!("# Format: a b  ->  token (N + {})", TOK_BPE_BASE);
+    let bpe = BPE::build(&corpus, max_merges);
+    bpe.save(output)?;
+    eprintln!(
+        "Saved {} merges to {}",
+        bpe.num_merges(),
+        output.display()
+    );
 
-    let mut merges: Vec<(u16, u16)> = Vec::new();
-    let mut next_tok = TOK_BPE_BASE;
+    Ok(())
+}
 
-    for merge_idx in 0..max_merges {
-        let counts = count_pairs(&corpus);
-        let Some((&(a, b), &freq)) = counts.iter().max_by_key(|(_, &v)| v) else {
-            eprintln!("No more pairs — stopping after {} merges", merge_idx);
-            break;
-        };
-        if freq < 2 {
-            eprintln!("Best pair frequency is 1 — stopping after {} merges", merge_idx);
-            break;
-        }
+fn cmd_train(corpus_path: &PathBuf, max_merges: u16) -> Result<()> {
+    let corpus_vecs = read_corpus(corpus_path)?;
+    let total_tokens: usize = corpus_vecs.iter().map(|e| e.len()).sum();
+    eprintln!("Loaded {} entries, {} tokens", corpus_vecs.len(), total_tokens);
 
-        eprintln!(
-            "Merge {}: ({} {}) -> {} [freq={}]",
-            merge_idx,
-            expand_token(a, &merges),
-            expand_token(b, &merges),
-            next_tok,
-            freq
-        );
+    let corpus: Vec<u16> = corpus_vecs.into_iter().flatten().collect();
+    let bpe = BPE::build(&corpus, max_merges);
+
+    println!(
+        "# BPE merge table: line N (0-indexed) defines token {}+N",
+        TOK_BPE_BASE
+    );
+    println!(
+        "# Format: a b  (pair merged into token N + {})",
+        TOK_BPE_BASE
+    );
+    for &(a, b) in bpe.merges() {
         println!("{} {}", a, b);
-
-        merges.push((a, b));
-        apply_merge(&mut corpus, a, b, next_tok);
-        next_tok += 1;
     }
-
-    let final_tokens: usize = corpus.iter().map(|e| e.len()).sum();
-    eprintln!(
-        "Done. Corpus reduced from {} to {} tokens ({:.1}% of original)",
-        total_tokens,
-        final_tokens,
-        100.0 * final_tokens as f64 / total_tokens as f64
-    );
 
     Ok(())
 }
@@ -392,7 +342,9 @@ fn cmd_decode(dir: &PathBuf, dict_path: &str) -> Result<()> {
 fn main() -> Result<()> {
     let args = Args::parse();
     match &args.cmd {
-        Cmd::Encode { dir } => cmd_encode(dir),
+        Cmd::BuildBpe { dir, output, dict, max_merges } => {
+            cmd_build_bpe(dir, dict, output, *max_merges)
+        }
         Cmd::Train { corpus, max_merges } => cmd_train(corpus, *max_merges),
         Cmd::Decode { dir, dict } => cmd_decode(dir, dict),
     }
