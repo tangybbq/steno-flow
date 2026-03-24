@@ -2,15 +2,24 @@
 //!
 //! ## Token assignments
 //!
-//! Tokens 0-24: the 25 steno keys, in bit order from high (bit 24) to low (bit 0):
-//!   0=#  1=^  2=+  3=S-  4=T-  5=K-  6=P-  7=W-  8=H-  9=R-  10=A-  11=O-  12=*
-//!   13=-E  14=-U  15=-F  16=-R  17=-P  18=-B  19=-L  20=-G  21=-T  22=-S  23=-D  24=-Z
+//! Tokens 0–31    : Replacement codes from bbq-steno/replacements.rs
+//!                  (suppress-space, cap-next, etc.)
+//! Tokens 32–255  : ASCII / UTF-8 text bytes
+//! Tokens 256–280 : Steno key tokens, one per key in bit order high→low (25 keys):
+//!   256=#  257=^  258=+  259=S-  260=T-  261=K-  262=P-  263=W-  264=H-  265=R-
+//!   266=A- 267=O- 268=*  269=-E  270=-U  271=-F  272=-R  273=-P  274=-B  275=-L
+//!   276=-G 277=-T 278=-S 279=-D  280=-Z
+//! Token 281      : BOST — beginning of stroke
+//! Token 282      : EOST — end of stroke
+//! Tokens 283–292 : DEL 0–9  (single-token delete counts)
+//! Tokens 293–301 : DEL 10, 20, … 90  (multi-of-10 delete counts)
+//! Tokens 302+    : BPE merges (assigned during training)
 //!
-//! Token 25: stroke separator (/)
-//! Token 26: BOS (beginning of sequence)
-//! Token 27: EOS (end of sequence)
-//! Token 28: force-translate (reserved)
-//! Tokens 29+: BPE merges (assigned during training)
+//! Note: the plan document says 256–279 for steno keys, but there are 25 keys
+//! (bits 24..=0), so the range is 256–280 and subsequent tokens shift by one.
+//!
+//! Large deletes are a sequence of DEL tokens summing to the total
+//! (e.g., DEL 16 = DEL 10 [293] + DEL 6 [289]).  DEL 0 means no deletion.
 
 use std::fs;
 use std::path::PathBuf;
@@ -24,12 +33,12 @@ use clap::{Parser, Subcommand};
 mod exercises;
 use exercises::ExerciseReader;
 
-// Special tokens
-pub const TOK_SEP: u16 = 25; // stroke separator '/'
-pub const TOK_BOS: u16 = 26; // beginning of sequence
-pub const TOK_EOS: u16 = 27; // end of sequence
-pub const TOK_FORCE: u16 = 28; // force-translate (reserved)
-pub const TOK_BASE: u16 = 29; // first BPE merge token
+pub const TOK_STENO_BASE: u16 = 256; // first steno key token; key i → 256+i (25 keys: 256–280)
+pub const TOK_BOST: u16 = 281;       // beginning of stroke
+pub const TOK_EOST: u16 = 282;       // end of stroke
+pub const TOK_DEL_0: u16 = 283;      // DEL 0 (no deletion); DEL n → 283+n for n=0..=9
+pub const TOK_DEL_10: u16 = 293;     // DEL 10; DEL 10n → 293+(n-1) for n=1..=9
+pub const TOK_BPE_BASE: u16 = 302;   // first BPE merge token
 
 /// Key names for bits 24..=0, in order from high bit to low bit.
 pub const KEY_NAMES: &[&str] = &[
@@ -60,18 +69,6 @@ pub const KEY_NAMES: &[&str] = &[
     "-Z",  // 24 bit 0
 ];
 
-/// Encode a single stroke as a sequence of key tokens (0-24), high bit first.
-fn stroke_tokens(stroke: Stroke) -> Vec<u16> {
-    let raw = stroke.into_raw();
-    let mut tokens = Vec::new();
-    for i in 0u32..25 {
-        let bit = 24 - i;
-        if raw & (1 << bit) != 0 {
-            tokens.push(i as u16);
-        }
-    }
-    tokens
-}
 
 
 #[derive(Parser)]
@@ -106,40 +103,15 @@ enum Cmd {
     },
 }
 
-fn cmd_encode(dir: &PathBuf) -> Result<()> {
-    let reader = ExerciseReader::new(dir)?;
-
-    let mut total_entries = 0usize;
-    let mut total_tokens = 0usize;
-
-    for (strokes, _translation) in reader {
-        let mut tokens = vec![TOK_BOS];
-        let mut first = true;
-        for stroke in &strokes {
-            if !first {
-                tokens.push(TOK_SEP);
-            }
-            first = false;
-            tokens.extend(stroke_tokens(*stroke));
-        }
-        tokens.push(TOK_EOS);
-
-        // Space-separated token integers, one entry per line
-        let line: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
-        println!("{}", line.join(" "));
-        total_tokens += tokens.len();
-        total_entries += 1;
-    }
-
-    eprintln!("{} entries, {} tokens", total_entries, total_tokens);
-
+fn cmd_encode(_dir: &PathBuf) -> Result<()> {
+    eprintln!("encode: not yet implemented with the new token format");
     Ok(())
 }
 
-/// Returns true for tokens that must not participate in a merge: stroke separator,
-/// BOS, EOS, and the reserved force-translate token.
+/// Returns true for tokens that must not participate in a BPE merge.
+/// BOST and EOST are the stroke delimiters; merges must not cross them.
 fn is_boundary(t: u16) -> bool {
-    t == TOK_SEP || t == TOK_BOS || t == TOK_EOS || t == TOK_FORCE
+    t == TOK_BOST || t == TOK_EOST
 }
 
 /// Read an encoded corpus into one Vec<u16> per line, parsing space-separated integers.
@@ -193,22 +165,24 @@ fn apply_merge(corpus: &mut Vec<Vec<u16>>, a: u16, b: u16, new_tok: u16) {
     }
 }
 
-/// Recursively expand a token to a human-readable string showing its constituent keys.
+/// Recursively expand a token to a human-readable string.
 ///
-/// Base tokens (0-24) expand to their key name ("S-", "-T", etc.).
-/// Special tokens expand to a short label ("SEP", "BOS", "EOS", "FORCE").
-/// Merged tokens expand recursively as "(left right)", showing how the token was built.
+/// Steno key tokens (256–280) expand to their key name ("S-", "-T", etc.).
+/// Structural tokens expand to a short label ("BOST", "EOST", "DEL_n").
+/// Merged tokens expand recursively as "(left right)".
 fn expand_token(tok: u16, merges: &[(u16, u16)]) -> String {
-    if (tok as usize) < KEY_NAMES.len() {
-        return KEY_NAMES[tok as usize].to_string();
+    if tok >= TOK_STENO_BASE && (tok as usize) < (TOK_STENO_BASE as usize + KEY_NAMES.len()) {
+        return KEY_NAMES[(tok - TOK_STENO_BASE) as usize].to_string();
     }
     match tok {
-        TOK_SEP   => "/".to_string(),
-        TOK_BOS   => "BOS".to_string(),
-        TOK_EOS   => "EOS".to_string(),
-        TOK_FORCE => "FORCE".to_string(),
+        TOK_BOST => "BOST".to_string(),
+        TOK_EOST => "EOST".to_string(),
+        t if t >= TOK_DEL_0 && t < TOK_DEL_10 => format!("DEL_{}", t - TOK_DEL_0),
+        t if t >= TOK_DEL_10 && t < TOK_BPE_BASE => {
+            format!("DEL_{}", (t - TOK_DEL_10 + 1) * 10)
+        }
         _ => {
-            let idx = (tok - TOK_BASE) as usize;
+            let idx = (tok - TOK_BPE_BASE) as usize;
             let (a, b) = merges[idx];
             format!("({} {})", expand_token(a, merges), expand_token(b, merges))
         }
@@ -226,12 +200,12 @@ fn cmd_train(corpus_path: &PathBuf, max_merges: usize) -> Result<()> {
     );
 
     // Print a header so the merge file is self-documenting.
-    // Each line: `a b` — the pair merged to produce token (29 + line_index).
-    println!("# BPE merge table: line N (0-indexed) defines token {}", TOK_BASE);
-    println!("# Format: a b  ->  token (N + {})", TOK_BASE);
+    // Each line: `a b` — the pair merged to produce token (302 + line_index).
+    println!("# BPE merge table: line N (0-indexed) defines token {}", TOK_BPE_BASE);
+    println!("# Format: a b  ->  token (N + {})", TOK_BPE_BASE);
 
     let mut merges: Vec<(u16, u16)> = Vec::new();
-    let mut next_tok = TOK_BASE;
+    let mut next_tok = TOK_BPE_BASE;
 
     for merge_idx in 0..max_merges {
         let counts = count_pairs(&corpus);
@@ -291,6 +265,48 @@ pub struct StrokeTranslation {
     pub stroke: Stroke,
     pub text: Vec<Replacement>,
     pub strokes: usize,
+}
+
+impl StrokeTranslation {
+    /// Encode this stroke as a token sequence:
+    /// `BOST key... EOST DEL_n text_bytes...`
+    ///
+    /// The DEL count is `strokes - 1`, encoded as a sequence of DEL tokens
+    /// summing to that value (DEL 10/20/.../90 for the tens, DEL 0-9 for the
+    /// remainder).  DEL 0 is always emitted when the count is zero.
+    ///
+    /// The text bytes come from `Replacement::encode(&self.text).as_bytes()`:
+    /// replacement codes are low bytes (0x01–0x1f) and ASCII text is 0x20–0x7f,
+    /// both mapping directly to token values per the token assignment table.
+    pub fn to_tokens(&self) -> Vec<u16> {
+        let mut tokens = Vec::new();
+
+        tokens.push(TOK_BOST);
+        let raw = self.stroke.into_raw();
+        for i in 0u32..25 {
+            let bit = 24 - i;
+            if raw & (1 << bit) != 0 {
+                tokens.push(TOK_STENO_BASE + i as u16);
+            }
+        }
+        tokens.push(TOK_EOST);
+
+        let del = self.strokes - 1;
+        let tens = del / 10;
+        let ones = del % 10;
+        if tens > 0 {
+            tokens.push(TOK_DEL_10 + (tens as u16 - 1));
+        }
+        if ones > 0 || tens == 0 {
+            tokens.push(TOK_DEL_0 + ones as u16);
+        }
+
+        for &byte in Replacement::encode(&self.text).as_bytes() {
+            tokens.push(byte as u16);
+        }
+
+        tokens
+    }
 }
 
 /// Feed `strokes` through a fresh `Lookup` and return the decoded words.
@@ -359,6 +375,14 @@ fn cmd_decode(dir: &PathBuf, dict_path: &str) -> Result<()> {
                 .join("/");
             let replacements: Vec<_> = word.iter().map(|st| &st.text).collect();
             println!("{}\t{:?}", stroke_str, replacements);
+
+            let token_str = word
+                .iter()
+                .flat_map(|st| st.to_tokens())
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("{}", token_str);
         }
     }
 
