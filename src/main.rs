@@ -16,8 +16,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use bbq_steno::stroke::Stroke;
+use bbq_steno::Stroke;
 use clap::{Parser, Subcommand};
+
+mod exercises;
+use exercises::ExerciseReader;
 
 // Special tokens
 pub const TOK_SEP: u16 = 25; // stroke separator '/'
@@ -68,46 +71,6 @@ fn stroke_tokens(stroke: Stroke) -> Vec<u16> {
     tokens
 }
 
-/// Parse one exercise file into token sequences, one per entry.
-/// Each returned Vec begins with BOS and ends with EOS.
-fn parse_file(path: &PathBuf) -> Result<Vec<Vec<u16>>> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
-
-    let mut entries = Vec::new();
-
-    for line in content.lines() {
-        let line = line.trim();
-
-        // Entry lines: 'translation': STROKE/STROKE/...
-        let Some(colon) = line.find("': ") else {
-            continue;
-        };
-        let stroke_part = &line[colon + 3..];
-
-        let mut tokens = vec![TOK_BOS];
-        let mut first = true;
-        for s in stroke_part.split('/') {
-            if !first {
-                tokens.push(TOK_SEP);
-            }
-            first = false;
-            let stroke = Stroke::from_text(s.trim()).map_err(|e| {
-                anyhow::anyhow!(
-                    "Invalid stroke {:?} in {}: {:?}",
-                    s,
-                    path.display(),
-                    e
-                )
-            })?;
-            tokens.extend(stroke_tokens(stroke));
-        }
-        tokens.push(TOK_EOS);
-        entries.push(tokens);
-    }
-
-    Ok(entries)
-}
 
 #[derive(Parser)]
 #[command(about = "Steno tokenization and BPE training tools")]
@@ -134,35 +97,31 @@ enum Cmd {
 }
 
 fn cmd_encode(dir: &PathBuf) -> Result<()> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
-        .with_context(|| format!("reading directory {}", dir.display()))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
-    paths.sort();
+    let reader = ExerciseReader::new(dir)?;
 
     let mut total_entries = 0usize;
     let mut total_tokens = 0usize;
 
-    for path in &paths {
-        let entries = parse_file(path)
-            .with_context(|| format!("parsing {}", path.display()))?;
-        for entry in &entries {
-            // Space-separated token integers, one entry per line
-            let line: Vec<String> = entry.iter().map(|t| t.to_string()).collect();
-            println!("{}", line.join(" "));
-            total_tokens += entry.len();
+    for (strokes, _translation) in reader {
+        let mut tokens = vec![TOK_BOS];
+        let mut first = true;
+        for stroke in &strokes {
+            if !first {
+                tokens.push(TOK_SEP);
+            }
+            first = false;
+            tokens.extend(stroke_tokens(*stroke));
         }
-        total_entries += entries.len();
+        tokens.push(TOK_EOS);
+
+        // Space-separated token integers, one entry per line
+        let line: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
+        println!("{}", line.join(" "));
+        total_tokens += tokens.len();
+        total_entries += 1;
     }
 
-    eprintln!(
-        "{} entries, {} tokens from {} files",
-        total_entries,
-        total_tokens,
-        paths.len()
-    );
+    eprintln!("{} entries, {} tokens", total_entries, total_tokens);
 
     Ok(())
 }
