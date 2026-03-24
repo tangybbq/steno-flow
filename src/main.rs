@@ -121,6 +121,15 @@ enum Cmd {
         #[arg(long, default_value = "../bbq-tool/full.bin")]
         dict: String,
     },
+    /// Decode a space-separated token stream from stdin to human-readable text
+    ///
+    /// BOST prints "/" (with a newline before each except the first), EOST prints "/: ",
+    /// DEL tokens print <DEL5> etc. (DEL 0 is suppressed), text bytes are decoded as
+    /// UTF-8 (control chars and invalid bytes shown as \u{XXXX}).
+    DecodeTokens {
+        /// BPE merge table (output of `build-bpe`)
+        bpe: PathBuf,
+    },
 }
 
 /// A word from the exercise corpus: its packed BPE token sequence and occurrence count.
@@ -401,6 +410,117 @@ fn cmd_decode(dir: &PathBuf, dict_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Flush a byte buffer to stdout, decoding as UTF-8.
+///
+/// Printable characters are emitted directly.  Control characters and invalid
+/// UTF-8 byte sequences are shown as `\u{XXXX}`.
+fn flush_bytes(buf: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < buf.len() {
+        match std::str::from_utf8(&buf[i..]) {
+            Ok(s) => {
+                for ch in s.chars() {
+                    if ch.is_control() {
+                        print!("\\u{{{:04X}}}", ch as u32);
+                    } else {
+                        print!("{}", ch);
+                    }
+                }
+                i = buf.len();
+            }
+            Err(e) => {
+                let valid_len = e.valid_up_to();
+                if valid_len > 0 {
+                    let valid = std::str::from_utf8(&buf[i..i + valid_len]).unwrap();
+                    for ch in valid.chars() {
+                        if ch.is_control() {
+                            print!("\\u{{{:04X}}}", ch as u32);
+                        } else {
+                            print!("{}", ch);
+                        }
+                    }
+                    i += valid_len;
+                }
+                // Invalid byte — show as \u{XX}
+                print!("\\u{{{:02X}}}", buf[i]);
+                i += 1;
+            }
+        }
+    }
+    buf.clear();
+}
+
+fn cmd_decode_tokens(bpe_path: &PathBuf) -> Result<()> {
+    use std::io::{BufRead, Write};
+
+    let bpe = BPE::load(bpe_path)?;
+
+    // Read all whitespace-separated token numbers from stdin.
+    let stdin = std::io::stdin();
+    let mut raw_tokens: Vec<u16> = Vec::new();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        for word in line.split_whitespace() {
+            if let Ok(n) = word.parse::<u16>() {
+                raw_tokens.push(n);
+            }
+        }
+    }
+
+    // Expand all BPE merge tokens to base tokens.
+    let tokens = bpe.unpack(&raw_tokens);
+
+    let mut first_bost = true;
+    let mut byte_buf: Vec<u8> = Vec::new();
+
+    for tok in tokens {
+        if tok == TOK_BOST {
+            flush_bytes(&mut byte_buf);
+            if first_bost {
+                print!("/");
+                first_bost = false;
+            } else {
+                println!();
+                print!("/");
+            }
+        } else if tok == TOK_EOST {
+            flush_bytes(&mut byte_buf);
+            print!("/: ");
+        } else if tok >= TOK_DEL_0 && tok < TOK_DEL_10 {
+            flush_bytes(&mut byte_buf);
+            let n = tok - TOK_DEL_0;
+            if n > 0 {
+                print!("<DEL{}>", n);
+            }
+            // DEL 0 is a no-op — suppress it
+        } else if tok >= TOK_DEL_10 && tok < TOK_BPE_BASE {
+            flush_bytes(&mut byte_buf);
+            let n = (tok - TOK_DEL_10 + 1) * 10;
+            print!("<DEL{}>", n);
+        } else if tok < TOK_STENO_BASE {
+            // Text byte (0–255); accumulate for UTF-8 decoding.
+            byte_buf.push(tok as u8);
+        } else if tok >= TOK_STENO_BASE && tok < TOK_BOST {
+            // Steno key (256–280) — unexpected in output region but handle gracefully.
+            flush_bytes(&mut byte_buf);
+            let key_idx = (tok - TOK_STENO_BASE) as usize;
+            if key_idx < KEY_NAMES.len() {
+                print!("[{}]", KEY_NAMES[key_idx]);
+            }
+        } else {
+            // Unexpanded BPE token (shouldn't occur after unpack).
+            flush_bytes(&mut byte_buf);
+            print!("<TOK{}>", tok);
+        }
+    }
+
+    flush_bytes(&mut byte_buf);
+    println!();
+    std::io::stdout().flush()?;
+
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     match &args.cmd {
@@ -411,5 +531,6 @@ fn main() -> Result<()> {
             cmd_train(exercises, dict, bpe, *context, *count)
         }
         Cmd::Decode { dir, dict } => cmd_decode(dir, dict),
+        Cmd::DecodeTokens { bpe } => cmd_decode_tokens(bpe),
     }
 }

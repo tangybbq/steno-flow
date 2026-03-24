@@ -7,15 +7,20 @@ Usage:
     ./infer.py --input corpus-001.txt   # explicit input file
     ./infer.py --count 5                # how many sequences to test
 
-For each sequence, the input region (BOST through EOST inclusive) is fed to
-the model, which then autoregressively generates tokens until it emits BOST
-(the end-of-translation signal) or hits the generation length limit.
+For each sequence, the input/output regions alternate: steno strokes (up to
+EOST) feed the model, which then autoregressively generates output tokens until
+it emits BOST (the end-of-translation signal) or hits MAX_GEN.  After each
+turn the ground-truth output is added to the context (teacher forcing) so that
+subsequent turns see the full history.  If a turn fails to reach BOST within
+MAX_GEN steps, inference stops for that sequence.
 
 TODO: once a Rust `decode-tokens` command is available, pipe output through it
 to display human-readable text rather than raw token numbers.
 """
 
 import argparse
+import subprocess
+import shlex
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -68,36 +73,91 @@ def load_sequences(path: str) -> list[list[int]]:
     return seqs
 
 
-def split_at_eost(seq: list[int]) -> tuple[list[int], list[int]]:
-    """Split sequence into input (up to and including EOST) and expected output."""
-    for i, t in enumerate(seq):
-        if t == EOST:
-            return seq[: i + 1], seq[i + 1 :]
-    return seq, []
+def parse_turns(seq: list[int]) -> list[tuple[list[int], list[int]]]:
+    """
+    Split a sequence into (input_region, expected_output) pairs.
+
+    Input region:  tokens from the current position up to and including EOST.
+    Output region: tokens after EOST up to and including the next BOST.
+
+    Each BOST that ends an output region also terminates that turn; the next
+    turn's input begins immediately after.
+    """
+    turns = []
+    i = 0
+    n = len(seq)
+    while i < n:
+        # Input: up through EOST
+        j = i
+        while j < n and seq[j] != EOST:
+            j += 1
+        if j >= n:
+            break
+        inp = seq[i:j + 1]          # includes EOST
+
+        # Output: after EOST through BOST
+        k = j + 1
+        while k < n and seq[k] != BOST:
+            k += 1
+        if k >= n:
+            break
+        out = seq[j + 1:k + 1]      # includes BOST
+
+        turns.append((inp, out))
+        i = k + 1                   # next turn starts after BOST
+    return turns
 
 
 @torch.inference_mode()
-def generate(model: StenoModel, input_tokens: list[int], device: torch.device) -> list[int]:
-    """Autoregressively generate output tokens after EOST until BOST or MAX_GEN."""
-    context = list(input_tokens)
-    output  = []
+def generate(model: StenoModel, context: list[int], device: torch.device) -> list[int]:
+    """Autoregressively generate output tokens until BOST or MAX_GEN."""
+    ctx    = list(context)
+    output = []
     for _ in range(MAX_GEN):
-        x      = torch.tensor([context], dtype=torch.long, device=device)
+        x      = torch.tensor([ctx], dtype=torch.long, device=device)
         logits = model(x)                          # (1, L, num_tokens)
         next_t = logits[0, -1, :].argmax().item()
         output.append(next_t)
-        context.append(next_t)
+        ctx.append(next_t)
         if next_t == BOST:
             break
     return output
+
+
+def find_decoder(bpe_path: str) -> list[str] | None:
+    """Return a command list for steno-tok decode-tokens, or None if not found."""
+    for candidate in ["./target/release/steno-tok", "./target/debug/steno-tok"]:
+        import os
+        if os.path.isfile(candidate):
+            return [candidate, "decode-tokens", bpe_path]
+    return None
+
+
+def decode_display(tokens: list[int], decoder_cmd: list[str] | None) -> str:
+    """Return a human-readable string for a token sequence.
+
+    Uses the steno-tok decoder when available; falls back to raw numbers.
+    """
+    if decoder_cmd is None:
+        return str(tokens)
+    token_str = " ".join(str(t) for t in tokens)
+    result = subprocess.run(decoder_cmd, input=token_str, capture_output=True, text=True)
+    return result.stdout.rstrip("\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Steno model inference")
     parser.add_argument("--input",      default="corpus-001.txt")
     parser.add_argument("--checkpoint", default="model.pt")
+    parser.add_argument("--bpe",        default="sflow.bpe")
     parser.add_argument("--count",      type=int, default=5)
     args = parser.parse_args()
+
+    decoder_cmd = find_decoder(args.bpe)
+    if decoder_cmd:
+        print(f"Decoder: {shlex.join(decoder_cmd)}")
+    else:
+        print("Decoder: not found — printing raw token numbers")
 
     device = (
         torch.device("cuda") if torch.cuda.is_available() else
@@ -114,13 +174,28 @@ def main():
 
     seqs = load_sequences(args.input)
     for i, seq in enumerate(seqs[: args.count]):
-        inp, expected = split_at_eost(seq)
-        predicted     = generate(model, inp, device)
+        turns = parse_turns(seq)
+        if not turns:
+            continue
 
-        print(f"--- sequence {i + 1} ---")
-        print(f"  input:     {inp}")
-        print(f"  expected:  {expected}")
-        print(f"  predicted: {predicted}")
+        print(f"--- sequence {i + 1} ({len(turns)} turn(s)) ---")
+        context = []
+        for t_idx, (inp, expected) in enumerate(turns):
+            context.extend(inp)
+            predicted = generate(model, context, device)
+
+            print(f"  turn {t_idx + 1}:")
+            print(f"    input:     {decode_display(inp,       decoder_cmd)}")
+            print(f"    expected:  {decode_display(expected,  decoder_cmd)}")
+            print(f"    predicted: {decode_display(predicted, decoder_cmd)}")
+
+            # Teacher-force the ground-truth output into the context.
+            context.extend(expected)
+
+            # If BOST wasn't reached, the model is lost — stop this sequence.
+            if not predicted or predicted[-1] != BOST:
+                print(f"    (did not reach BOST within {MAX_GEN} steps, stopping)")
+                break
         print()
 
 

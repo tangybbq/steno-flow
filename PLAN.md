@@ -66,14 +66,26 @@ strategy if statistics reveal unexpected structure.
 
 ## Phase 2: Tokenization — DECIDED AND IMPLEMENTED
 
-### Steno token assignments (fixed)
-- Tokens 0–24: the 25 steno keys in bit order, high bit (bit 24 = `#`) to low (bit 0 = `-Z`):
-  `# ^ + S- T- K- P- W- H- R- A- O- * -E -U -F -R -P -B -L -G -T -S -D -Z`
-- Token 25: stroke separator `/`
-- Token 26: BOS (beginning of sequence)
-- Token 27: EOS (end of sequence)
-- Token 28: force-translate (reserved for future use)
-- Tokens 29+: BPE merges learned from the corpus
+### Token assignments (fixed)
+
+The full token table as implemented in `steno-flow/src/main.rs`:
+
+| Range      | Count | Meaning |
+|------------|------:|---------|
+| 0–31       |    32 | `bbq-steno` replacement codes (suppress-space, cap-next, etc.) |
+| 32–255     |   224 | ASCII / UTF-8 text bytes — token value equals the byte value |
+| 256–280    |    25 | Steno keys, one per key, high bit to low bit: `# ^ + S- T- K- P- W- H- R- A- O- * -E -U -F -R -P -B -L -G -T -S -D -Z` |
+| 281        |     1 | **BOST** — beginning of stroke (also end-of-output signal during inference) |
+| 282        |     1 | **EOST** — end of stroke (start-of-output signal during inference) |
+| 283–292    |    10 | **DEL 0–9** — delete-count for this stroke (single digit; DEL 0 = no deletion) |
+| 293–301    |     9 | **DEL 10, 20, … 90** — for deletes ≥ 10; large deletes are a sum of tokens |
+| 302+       |     ∞ | BPE merge tokens, learned from the corpus |
+
+A `StrokeTranslation` encodes as: `BOST key… EOST DEL_n text_bytes…`
+
+Large delete counts are split into tokens that sum to the total (e.g., DEL 16 = DEL\_10 [293] + DEL\_6 [289]).  DEL 0 is always emitted when `strokes == 1` (no rollback needed).
+
+Note: the plan originally described a different token layout (0–28 for steno keys); the implementation above is the authoritative one.
 
 ### BPE over steno keys — IMPLEMENTED (`steno-tok train`)
 - Start from the 25 atomic key tokens; BPE merges start at token 29
