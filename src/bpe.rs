@@ -245,6 +245,7 @@ impl BPE {
     }
 
     /// The merge pairs in order.  Merge `i` defines token `TOK_BPE_BASE + i`.
+    #[allow(dead_code)]
     pub fn merges(&self) -> &[(u16, u16)] {
         &self.merges
     }

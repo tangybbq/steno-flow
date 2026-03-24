@@ -21,7 +21,9 @@
 //! Large deletes are a sequence of DEL tokens summing to the total
 //! (e.g., DEL 16 = DEL 10 [293] + DEL 6 [289]).  DEL 0 means no deletion.
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -95,13 +97,21 @@ enum Cmd {
         #[arg(short, long, default_value = "256")]
         max_merges: u16,
     },
-    /// Learn BPE merge rules from an encoded corpus (outputs merge table to stdout)
+    /// Generate BPE-encoded training sequences from an exercise corpus
     Train {
-        /// Encoded corpus file (space-separated token integers, one entry per line)
-        corpus: PathBuf,
-        /// Maximum number of BPE merges to learn
-        #[arg(short, long, default_value = "256")]
-        max_merges: u16,
+        /// Directory containing exercise files
+        exercises: PathBuf,
+        /// BPE merge table (output of `build-bpe`)
+        bpe: PathBuf,
+        /// Path to the binary dictionary
+        #[arg(long, default_value = "../bbq-tool/full.bin")]
+        dict: String,
+        /// Number of tokens per training sequence
+        #[arg(long, default_value = "256")]
+        context: usize,
+        /// Number of training sequences to generate
+        #[arg(long, default_value = "1000")]
+        count: usize,
     },
     /// Decode exercises: look up strokes through the dictionary and print word groupings
     Decode {
@@ -113,23 +123,54 @@ enum Cmd {
     },
 }
 
-/// Read an encoded corpus (space-separated token integers, one entry per line).
-fn read_corpus(path: &PathBuf) -> Result<Vec<Vec<u16>>> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("reading corpus {}", path.display()))?;
-    let mut entries = Vec::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+/// A word from the exercise corpus: its packed BPE token sequence and occurrence count.
+struct WordEntry {
+    tokens: Vec<u16>,
+    count: usize,
+}
+
+/// Build a frequency table of words from the exercise corpus.
+///
+/// Each key is the sequence of strokes that produces the word.  Words that
+/// appear in multiple exercises are merged by incrementing the count; the
+/// token sequence is computed once on the first encounter.
+fn build_word_map(
+    dir: &PathBuf,
+    dicts: &[Dict],
+    bpe: &BPE,
+) -> Result<HashMap<Vec<u32>, WordEntry>> {
+    let reader = ExerciseReader::new(dir)?;
+    let mut map: HashMap<Vec<u32>, WordEntry> = HashMap::new();
+
+    for (strokes, _translation) in reader {
+        let words = decode_entry(&strokes, dicts);
+        for word in words {
+            let key: Vec<u32> = word.iter().map(|st| st.stroke.into_raw()).collect();
+            let entry = map.entry(key).or_insert_with(|| {
+                let raw: Vec<u16> = word.iter().flat_map(|st| st.to_tokens()).collect();
+                WordEntry { tokens: bpe.pack(&raw), count: 0 }
+            });
+            entry.count += 1;
         }
-        let tokens: Vec<u16> = line
-            .split_ascii_whitespace()
-            .map(|s| s.parse::<u16>().with_context(|| format!("bad token {:?}", s)))
-            .collect::<Result<_>>()?;
-        entries.push(tokens);
     }
-    Ok(entries)
+
+    Ok(map)
+}
+
+/// Pick a random word from the frequency table, weighted by occurrence count.
+fn pick_word<'a>(
+    map: &'a HashMap<Vec<u32>, WordEntry>,
+    total: usize,
+    rng: &mut impl rand::Rng,
+) -> &'a WordEntry {
+    let mut r = rng.gen_range(0..total);
+    for entry in map.values() {
+        if r < entry.count {
+            return entry;
+        }
+        r -= entry.count;
+    }
+    map.values().next().expect("word map is non-empty")
 }
 
 fn cmd_build_bpe(
@@ -171,24 +212,45 @@ fn cmd_build_bpe(
     Ok(())
 }
 
-fn cmd_train(corpus_path: &PathBuf, max_merges: u16) -> Result<()> {
-    let corpus_vecs = read_corpus(corpus_path)?;
-    let total_tokens: usize = corpus_vecs.iter().map(|e| e.len()).sum();
-    eprintln!("Loaded {} entries, {} tokens", corpus_vecs.len(), total_tokens);
+fn cmd_train(
+    exercises: &PathBuf,
+    dict_path: &str,
+    bpe_path: &PathBuf,
+    context: usize,
+    count: usize,
+) -> Result<()> {
+    let bpe = BPE::load(bpe_path)?;
+    let dicts = load_dict(dict_path)?;
 
-    let corpus: Vec<u16> = corpus_vecs.into_iter().flatten().collect();
-    let bpe = BPE::build(&corpus, max_merges);
+    let map = build_word_map(exercises, &dicts, &bpe)?;
+    let total_weight: usize = map.values().map(|e| e.count).sum();
+    eprintln!(
+        "Loaded {} unique words, {} total occurrences",
+        map.len(),
+        total_weight
+    );
 
-    println!(
-        "# BPE merge table: line N (0-indexed) defines token {}+N",
-        TOK_BPE_BASE
-    );
-    println!(
-        "# Format: a b  (pair merged into token N + {})",
-        TOK_BPE_BASE
-    );
-    for &(a, b) in bpe.merges() {
-        println!("{} {}", a, b);
+    let mut rng = rand::thread_rng();
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+
+    for _ in 0..count {
+        let mut buffer: Vec<u16> = Vec::with_capacity(context);
+        while buffer.len() < context {
+            let entry = pick_word(&map, total_weight, &mut rng);
+            buffer.extend_from_slice(&entry.tokens);
+        }
+        buffer.truncate(context);
+
+        let mut first = true;
+        for tok in &buffer {
+            if !first {
+                write!(out, " ")?;
+            }
+            write!(out, "{}", tok)?;
+            first = false;
+        }
+        writeln!(out)?;
     }
 
     Ok(())
@@ -345,7 +407,9 @@ fn main() -> Result<()> {
         Cmd::BuildBpe { dir, output, dict, max_merges } => {
             cmd_build_bpe(dir, dict, output, *max_merges)
         }
-        Cmd::Train { corpus, max_merges } => cmd_train(corpus, *max_merges),
+        Cmd::Train { exercises, bpe, dict, context, count } => {
+            cmd_train(exercises, dict, bpe, *context, *count)
+        }
         Cmd::Decode { dir, dict } => cmd_decode(dir, dict),
     }
 }
