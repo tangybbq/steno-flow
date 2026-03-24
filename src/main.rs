@@ -280,52 +280,65 @@ fn load_dict(path: &str) -> Result<Vec<Dict>> {
     Ok(dicts)
 }
 
-/// Feed `strokes` through a fresh `Lookup` and return the decoded words as
-/// `(strokes_for_word, replacements)` pairs.
+/// A single steno stroke paired with the raw dictionary replacement it produced.
 ///
-/// Word boundaries are determined by two rules applied after collecting all
-/// (Stroke, Action) pairs:
+/// The `text` is whatever `Lookup::add` returned for this stroke at the time
+/// it was processed.  `strokes` is the count from `Action::Add`: a value
+/// greater than 1 means this stroke completed a multi-stroke dictionary entry
+/// that consumed that many strokes total, superseding the translations of the
+/// preceding `strokes - 1` entries.  That interpretation is left to the caller.
+pub struct StrokeTranslation {
+    pub stroke: Stroke,
+    pub text: Vec<Replacement>,
+    pub strokes: usize,
+}
+
+/// Feed `strokes` through a fresh `Lookup` and return the decoded words.
 ///
-/// 1. When an `Action::Add` has `strokes > 1`, it consumed that many strokes
-///    total — the preceding `strokes - 1` groups are merged into the current one.
-/// 2. After grouping, any group whose replacement vec starts with
-///    `Replacement::DeleteSpace` is merged into the preceding group, because
-///    it attaches to the preceding word rather than starting a new one.
-fn decode_entry(strokes: &[Stroke], dicts: &[Dict]) -> Vec<(Vec<Stroke>, Vec<Replacement>)> {
+/// Each element of the returned vec is one word, represented as an ordered
+/// list of `StrokeTranslation`s — one per stroke contributing to that word.
+///
+/// Word boundaries are determined by two rules:
+///
+/// 1. When `Action::Add` has `strokes > 1`, the action consumed that many
+///    strokes total; the preceding `strokes - 1` groups are merged into the
+///    current one.  Each stroke retains the translation it had at the time
+///    it was processed.
+/// 2. Any group whose final stroke has a `text` starting with
+///    `Replacement::DeleteSpace` is attached to the preceding word rather
+///    than starting a new one.
+fn decode_entry(strokes: &[Stroke], dicts: &[Dict]) -> Vec<Vec<StrokeTranslation>> {
     let mut lookup = Lookup::new(dicts.to_vec());
 
-    // Build effective groups, merging multi-stroke matches as we go.
-    let mut groups: Vec<(Vec<Stroke>, Vec<Replacement>)> = Vec::new();
+    let mut groups: Vec<Vec<StrokeTranslation>> = Vec::new();
     for &stroke in strokes {
         match lookup.add(stroke) {
             Action::Undo => {
                 groups.pop();
             }
             Action::Add { text, strokes: count } => {
-                // This action consumed `count` strokes. Drain the last count-1
-                // groups and collect their strokes to merge with the current one.
+                // Merge the last count-1 groups into this one, preserving
+                // each stroke's translation as it was recorded.
                 let merge_from = groups.len().saturating_sub(count - 1);
-                let merged: Vec<Stroke> = groups
-                    .drain(merge_from..)
-                    .flat_map(|(ss, _)| ss)
-                    .collect();
-                let mut word_strokes = merged;
-                word_strokes.push(stroke);
-                groups.push((word_strokes, text));
+                let mut group: Vec<StrokeTranslation> =
+                    groups.drain(merge_from..).flatten().collect();
+                group.push(StrokeTranslation { stroke, text, strokes: count });
+                groups.push(group);
             }
         }
     }
 
-    // Merge groups that start with DeleteSpace into the preceding group.
-    let mut words: Vec<(Vec<Stroke>, Vec<Replacement>)> = Vec::new();
-    for (word_strokes, text) in groups {
-        let attach = matches!(text.first(), Some(Replacement::DeleteSpace));
+    // Attach any group starting with DeleteSpace to the preceding word.
+    let mut words: Vec<Vec<StrokeTranslation>> = Vec::new();
+    for group in groups {
+        let attach = matches!(
+            group.last().and_then(|st| st.text.first()),
+            Some(Replacement::DeleteSpace)
+        );
         if attach && !words.is_empty() {
-            let prev = words.last_mut().unwrap();
-            prev.0.extend(word_strokes);
-            prev.1.extend(text);
+            words.last_mut().unwrap().extend(group);
         } else {
-            words.push((word_strokes, text));
+            words.push(group);
         }
     }
 
@@ -338,12 +351,13 @@ fn cmd_decode(dir: &PathBuf, dict_path: &str) -> Result<()> {
 
     for (strokes, _translation) in reader {
         let words = decode_entry(&strokes, &dicts);
-        for (word_strokes, replacements) in words {
-            let stroke_str = word_strokes
+        for word in words {
+            let stroke_str = word
                 .iter()
-                .map(|s| s.to_string())
+                .map(|st| st.stroke.to_string())
                 .collect::<Vec<_>>()
                 .join("/");
+            let replacements: Vec<_> = word.iter().map(|st| &st.text).collect();
             println!("{}\t{:?}", stroke_str, replacements);
         }
     }
