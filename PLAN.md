@@ -51,7 +51,34 @@ Resolve the 38 divergences before using the corpus as ML training data.
   This fixes "serveings" and similar; also enables pruning large numbers of redundant
   suffix entries from the Phoenix dictionary once rules are in place.
 
-### 1d: Corpus statistics
+### 1d: Brief and Mandatory classification
+
+Phoenix theory contains two classes of entries that deliberately *do not* follow the phonetic
+rules: **Briefs** (arbitrary shorthand strokes chosen for speed) and **Mandatories** (required
+theory strokes that override the normal rules, e.g. `-F` for "of", `T-` for "the"). Training
+the model on these alongside phonetically-regular entries introduces conflicting signal and
+hurts generalization.
+
+**Strategy**: route these to a small exception dictionary (the NFA already handles them
+perfectly) and exclude them from model training data.
+
+**Classification approach**:
+- Use the chapter-by-chapter summary lists from the Phoenix theory textbook as the seed set —
+  these explicitly enumerate briefs and mandatories by category
+- The exception list is expected to be on the order of a few hundred entries
+- Entries *not* on the exception list are treated as phonetically-regular and used for training
+- Open question: some entries are borderline (common phrases that have been abbreviated but
+  loosely follow the rules); flag these for manual review rather than automatic exclusion
+
+**Steps**:
+- [ ] Transcribe the brief/mandatory summary lists from the textbook into a machine-readable
+  form (stroke → category label)
+- [ ] Cross-reference against the exercise corpus to tag each entry as exception or regular
+- [ ] Verify that the NFA dictionary covers all tagged exceptions reliably
+- [ ] Build a filtered corpus (regular entries only) for model training; keep the full
+  corpus for dictionary use
+
+### 1e: Corpus statistics
 - Distribution of stroke sequence lengths (strokes per entry)
 - Distribution of English output lengths (words/characters per entry)
 - Vocabulary of steno strokes: how many unique strokes appear? How many appear rarely?
@@ -59,8 +86,8 @@ Resolve the 38 divergences before using the corpus as ML training data.
 - Identify single-stroke phrases (briefs) vs. compositional entries
 
 ### Decision point
-Complete corpus cleanup (1c) and statistics (1d) before proceeding. Revise tokenization
-strategy if statistics reveal unexpected structure.
+Complete corpus cleanup (1c), brief/mandatory classification (1d), and statistics (1e)
+before proceeding. Revise tokenization strategy if statistics reveal unexpected structure.
 
 ---
 
@@ -178,15 +205,36 @@ Run the NFA over the exercise corpus to produce a fully-aligned parallel dataset
 ### 3c: Initial model
 - Implement causal encoder + structured output head as described above
 - Start small: 2–4 layers, d_model=64 or 128
-- Train on NFA-aligned exercise corpus
+- Train on NFA-aligned (phonetically-regular) exercise corpus only — exception entries
+  are handled by the dictionary and excluded from model training (see Phase 1d)
 - Evaluate: exact match on held-out set, delete_count accuracy, English token accuracy
 
-### 3d: Probe generalization
+### 3d: Inference decoding and confidence visibility
+
+**Token selection**: the current implementation uses greedy argmax (`logits.argmax()`).
+This is appropriate for deterministic transduction — sampling from the distribution would
+introduce random noise into what should be a deterministic mapping. Argmax is the right
+default.
+
+**The real concern — uncertainty visibility**: argmax always acts confident, even when
+two tokens have nearly equal logit values. To make failures easier to diagnose:
+- After softmax, report the top-token probability for each generated token
+- Flag any generation step where `max(softmax(logits))` falls below a threshold
+  (e.g. 0.8) as a *low-confidence* prediction
+- Optionally show the top-k (e.g. k=3) candidates and their probabilities for flagged
+  steps, so you can see what the model was "choosing between"
+- Sequence-level confidence: the product (or min) of per-token probabilities; sequences
+  below a threshold are candidates for dictionary fallback in the hybrid system (3f)
+
+This is distinct from *sampling* — we still take the argmax, but we surface the score
+so that failures can be categorized as confident-wrong vs. uncertain.
+
+### 3e: Probe generalization
 - Test on proper nouns not in training set (construct test cases from novel strokes)
 - Test on novel stroke combinations: does the model produce phonetically plausible output?
 - Measure whether BPE merge structure helps generalize (compound tokens like PH, AO)
 
-### 3e: Hybrid: model + dictionary
+### 3f: Hybrid: model + dictionary
 - When the stroke sequence is known to the dictionary, use the dictionary (exact, reliable)
 - When unknown, fall back to the model
 - Measure what fraction of real-world novel input falls to the model

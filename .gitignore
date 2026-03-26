@@ -1,1 +1,11 @@
 /target/
+/__pycache__/
+
+# The network model itself.
+model.pt
+
+# The BPE tokenization.
+sflow.bpe
+
+# Tasks are transient and not part of the workspace.
+TASKS.md
