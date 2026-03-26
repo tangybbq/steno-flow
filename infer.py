@@ -31,11 +31,32 @@ EOST       = 282
 IGNORE_IDX = -1
 MAX_GEN    = 128
 
+# --- RMSNorm (must match train.py) ---
+class RMSNorm(nn.Module):
+    def __init__(self, d_model: int, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(d_model))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+
+
 # --- Mamba backend (same fallback logic as train.py) ---
 try:
-    from mamba_ssm import Mamba as MambaLayer
+    from mamba_ssm import Mamba as _MambaCore
+
+    class MambaLayer(nn.Module):
+        def __init__(self, d_model: int, d_state: int = 16, d_conv: int = 4, expand: int = 2):
+            super().__init__()
+            self.norm  = RMSNorm(d_model)
+            self.block = _MambaCore(d_model=d_model, d_state=d_state, d_conv=d_conv, expand=expand)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.block(self.norm(x)) + x
+
 except ImportError:
-    from mamba_minimal import MambaBlock, ModelArgs
+    from mamba_minimal import ResidualBlock, ModelArgs
 
     class MambaLayer(nn.Module):
         def __init__(self, d_model: int, d_state: int = 16, d_conv: int = 4, expand: int = 2):
@@ -44,7 +65,7 @@ except ImportError:
                 d_model=d_model, n_layer=1, vocab_size=1,
                 d_state=d_state, d_conv=d_conv, expand=expand,
             )
-            self.block = MambaBlock(args)
+            self.block = ResidualBlock(args)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.block(x)
@@ -56,12 +77,16 @@ class StenoModel(nn.Module):
         self.embed   = nn.Embedding(num_tokens, d_word)
         self.mamba1  = MambaLayer(d_model=d_word, d_state=d_state)
         self.mamba2  = MambaLayer(d_model=d_word, d_state=d_state)
+        self.mamba3  = MambaLayer(d_model=d_word, d_state=d_state)
+        self.norm_f  = RMSNorm(d_word)
         self.unembed = nn.Linear(d_word, num_tokens, bias=False)
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         x = self.embed(tokens)
         x = self.mamba1(x)
         x = self.mamba2(x)
+        x = self.mamba3(x)
+        x = self.norm_f(x)
         return self.unembed(x)
 
 
