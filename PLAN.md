@@ -33,6 +33,45 @@ Understand the corpus before building anything.
 - Conclusion: the dictionary is a solid training signal; divergences are addressable before
   Phase 2
 
+### 1b': Mandatory stroke audit and correction tooling
+
+Before cleaning the corpus for ML use, audit whether the exercise corpus itself reflects
+the correct (canonical) strokes — particularly for mandatories, which must be written a
+specific way in Phoenix theory. The steno-drill SRS database (`~/steno/steno-drill/learn.db`)
+and exercise files (`phoenix/exercises/`) are the authoritative source of what
+the user actually writes.
+
+**Context**: the user may have learned some mandatory words with phonetically-valid but
+non-canonical strokes (e.g., "month" written as PHUPBGT — phonetic with explicit -GT for
+"-th" — vs. the mandatory PHUPBT). With SRS-based re-learning, corrections are relatively
+low-cost: corrected entries are marked due immediately and resurface for drilling soon.
+A parallel web-app reimplementation of steno-drill is in progress; tooling should work
+at the file and SQLite level so it's compatible with both.
+
+**Tooling to build** (Python scripts in `steno-flow/`, referencing steno-drill paths):
+
+- [ ] **`audit-mandatories.py`**: cross-reference `phoenix/theory/mandatories.md` against the
+  exercise corpus. For each mandatory word, find all exercise entries containing it,
+  attempt word-to-stroke alignment (straightforward for single-word entries; flagged for
+  manual review when ambiguous), and report divergences:
+  `(word, canonical_stroke, found_stroke, exercise_file, entry)`.
+
+- [ ] **`fix-stroke.py <old> <new>`**: replace a stroke component everywhere it appears.
+  - Splits stroke sequences on `/`, replaces matching components, rejoins
+  - Handles suffixed forms by prefix-matching (e.g. fixing PHUPBGT also catches PHUPBGTS)
+  - Updates exercise files in `phoenix/exercises/` and both `learn` and `lesson` tables in the DB
+  - SRS reset for affected `learn` entries: sets `next = now` so the entry surfaces
+    for review soon; leaves `goods`, `interval`, and `factor` intact
+  - Prints a dry-run diff and prompts for confirmation before writing
+
+**Dependency**: `phoenix/theory/mandatories.md` must be expanded from Phoenix book notation to
+canonical steno keys before the audit can compare strokes (G→TKPW, M→PH, etc. — see
+CLAUDE.md for the full table). A small helper function handles this expansion.
+
+**Output of this phase**: a corrected exercise corpus and SRS database where mandatory
+strokes match the canonical Phoenix theory forms. This is a prerequisite for accurate
+classification in 1d.
+
 ### 1c: Corpus cleanup (current focus)
 
 Resolve the 38 divergences before using the corpus as ML training data.
@@ -63,22 +102,48 @@ hurts generalization.
 perfectly) and exclude them from model training data.
 
 **Classification approach**:
-- Use the chapter-by-chapter summary lists from the Phoenix theory textbook as the seed set —
-  these explicitly enumerate briefs and mandatories by category
-- The exception list is expected to be on the order of a few hundred entries
-- Entries *not* on the exception list are treated as phonetically-regular and used for training
-- Open question: some entries are borderline (common phrases that have been abbreviated but
-  loosely follow the rules); flag these for manual review rather than automatic exclusion
+- The Phoenix theory reference lists have been OCR'd and are available in `phoenix/theory/`:
+  mandatories (~95), contractions (~85), briefs (~250), phrases (~150), homonyms (~400 pairs).
+  These are the seed set for the exception dictionary.
+- The exception list is ~1,000–1,500 strokes total — larger than originally estimated, but
+  still very manageable for an NFA-based lookup.
+- Entries *not* in any exception list are treated as phonetically-regular and used for training.
+- Borderline cases (e.g. homonym base strokes — phonetically valid but conflict-resolution
+  adds a non-phonetic suffix) should be handled by keeping the base stroke as regular and
+  routing only the conflict-distinction variant to the exception dictionary.
+- Note: book notation (G, M, N, etc.) must be expanded to canonical steno keys before
+  comparison — see CLAUDE.md for the expansion table.
 
 **Steps**:
-- [ ] Transcribe the brief/mandatory summary lists from the textbook into a machine-readable
-  form (stroke → category label)
-- [ ] Cross-reference against the exercise corpus to tag each entry as exception or regular
-- [ ] Verify that the NFA dictionary covers all tagged exceptions reliably
-- [ ] Build a filtered corpus (regular entries only) for model training; keep the full
-  corpus for dictionary use
+- [ ] Build notation expander: book shorthand → canonical steno keys (G→TKPW, M→PH, etc.)
+- [ ] Cross-reference expanded exception lists against the exercise corpus; tag each entry
+  as: mandatory / contraction / brief / phrase / homonym-conflict / phonetic-regular
+- [ ] Assess brief/phrase coverage: which ones appear in the corpus (user has learned them),
+  which don't (user writes phonetically) — informs what belongs in the exception dictionary
+- [ ] Verify that the NFA dictionary covers all tagged exception entries reliably
+- [ ] Build a filtered corpus (phonetic-regular entries only) for model training; keep the
+  full corpus for dictionary and SRS use
 
-### 1e: Corpus statistics
+### 1e: Additional theory reference scanning
+
+The Phoenix theory book contains further sections not yet digitized that are relevant to
+corpus expansion and model training:
+
+- **Theory summary section** (earlier in the book): explains the phonetic rules themselves —
+  what makes an entry "regular." Useful for validating the phonetic/exception classification
+  and understanding edge cases. Scan and OCR.
+
+- **37-page word list**: complete words with their canonical strokes. Unlike the RTF
+  dictionary (which is NFA-decomposed and context-dependent), this list gives clean
+  word→stroke pairs — potentially better training signal. Assess OCR feasibility on a
+  few pages; if quality is sufficient, convert to a structured table.
+
+- **Number systems**: two approaches — number-bar (digits with the number bar) and a
+  rule-based system. The rule-based system is reportedly regular and may be directly
+  learnable by the model rather than requiring explicit exception entries. Scan and
+  assess whether to include in model training or handle as rules.
+
+### 1f: Corpus statistics
 - Distribution of stroke sequence lengths (strokes per entry)
 - Distribution of English output lengths (words/characters per entry)
 - Vocabulary of steno strokes: how many unique strokes appear? How many appear rarely?
@@ -86,8 +151,9 @@ perfectly) and exclude them from model training data.
 - Identify single-stroke phrases (briefs) vs. compositional entries
 
 ### Decision point
-Complete corpus cleanup (1c), brief/mandatory classification (1d), and statistics (1e)
-before proceeding. Revise tokenization strategy if statistics reveal unexpected structure.
+Complete mandatory audit and correction (1b'), corpus cleanup (1c), classification (1d),
+and statistics (1f) before proceeding. Additional theory scanning (1e) can overlap with
+later phases. Revise tokenization strategy if statistics reveal unexpected structure.
 
 ---
 

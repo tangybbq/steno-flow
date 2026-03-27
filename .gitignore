@@ -9,3 +9,6 @@ sflow.bpe
 
 # Tasks are transient and not part of the workspace.
 TASKS.md
+
+# The Phoenix Theory is not public
+phoenix/

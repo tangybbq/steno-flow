@@ -29,7 +29,7 @@ from model import StenoModel, mamba_backend
 
 
 # --- Training configuration ---
-exercises_dir = os.path.expanduser("~/steno/steno-drill/phoenix")
+exercises_dir = os.path.join(os.path.dirname(__file__), "phoenix/exercises")
 
 
 # --- Vocabulary size: derived from the BPE file ---

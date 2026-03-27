@@ -18,7 +18,7 @@ See PLAN.md for the detailed exploration plan.
 - `../bbq-tool` — tool that encodes dictionaries into the binary format used by bbq-steno
 
 ## Exercise corpus
-- `~/steno/steno-drill/phoenix/` — 183 exercise files, ~10,660 entries total
+- `phoenix/exercises/` — 183 exercise files, ~10,660 entries total
 - Format: title line, blank line, then entries of the form `'translation': STOKE/STROKE/...`
 - Multi-stroke words are separated by `/`; the entries represent how the user actually writes
   (not just one valid dictionary interpretation)
@@ -67,6 +67,112 @@ two components is something to learn through experimentation.
   and `bbq-tool` infrastructure
 - **ML framework**: TBD (TensorFlow and PyTorch are candidates); ML development and
   training runs will happen on the GPU machine via SSH
+
+# Theory reference materials
+
+The `phoenix/theory/` directory contains transcriptions of the Phoenix Theory non-phonetic
+reference guide (scanned PDF → OCR → cleaned up). These files are **proprietary and not
+checked in to this repo** (copyright © 2014 Chicory Meadow, LLC); they live in the separate
+`phoenix` git repository. Useful local references:
+- `phoenix/theory/mandatories.md` — ~95 mandatory strokes with lesson numbers
+- `phoenix/theory/contractions.md` — ~85 contraction strokes
+- `phoenix/theory/briefs.md` — ~250 brief strokes with lesson numbers
+- `phoenix/theory/phrases.md` — ~150 multi-word phrase strokes
+- `phoenix/theory/homonyms.md` — ~400 homonym pairs with conflict distinction stroke rules
+- `phoenix/theory/months-days-states.md` — months, days, all 50 states
+- `phoenix/theory/punctuation.md` — punctuation symbols and function commands
+
+## Phoenix theory book notation (phonetic shorthand)
+
+The theory book uses phonetic single-letter abbreviations for left-hand consonant clusters.
+Before comparing book strokes to canonical steno keys (as used in the corpus and dictionary),
+these must be expanded:
+
+| Book letter | Canonical keys | Sound |
+|-------------|----------------|-------|
+| B (initial) | PW | b |
+| D (initial) | TK | d |
+| F (initial) | TP | f |
+| G (initial) | TKPW | g |
+| J (initial) | SKWR | j |
+| L (initial) | HR | l |
+| M (initial) | PH | m |
+| N (initial) | TPH | n |
+| V (initial) | SR | v |
+| N (final)   | -PB | n |
+| M (final)   | -PL | m |
+
+Examples: `MAEND` (Monday) → `PHAEPBD`; `GOEG` (going) → `TKPWOEG`;
+`TAERN` (attorney) → `TAERPB`; `GUFMT` (government) → `TKPWUFPLT`.
+
+## OCR workflow for scanned PDFs
+
+### Local: Tesseract
+
+Tools available (both installed via Homebrew):
+- `pdftoppm` (from `poppler`) — renders PDF pages to images
+- `tesseract` — OCR; must be run **from the same directory as the image file**
+
+Workflow for a scanned PDF:
+```sh
+# Render at 300 DPI to TIFF (best quality for tesseract)
+pdftoppm -r 300 -tiff input.pdf /tmp/prefix
+
+# OCR each page (run from /tmp — tesseract requires local path)
+cd /tmp
+tesseract prefix-01.tif output-01 --psm 6
+
+# For two-column pages, psm 4 may work better; psm 6 = uniform block
+```
+
+The spiral binding on Phoenix theory books causes left-margin noise in OCR output but
+does not affect the content columns. Filter lines that are purely decorative characters.
+
+### Cloud: AWS Textract (preferred for table pages)
+
+AWS Textract dramatically outperforms Tesseract on the Phoenix theory book pages.
+Tested on the briefs page (two dense columns, word/stroke/lesson): Textract correctly
+split both columns into separate structured tables with 88–95% per-cell confidence,
+got every stroke correct, and handled multi-stroke entries (e.g. `encourage → /N-/KURJ`).
+Tesseract on the same page produced ~95% raw text accuracy but with significant layout
+noise from the spiral binding.
+
+The AWS CLI (`aws textract`) supports this natively — no extra tooling needed beyond
+having credentials configured and `textract:AnalyzeDocument` permission.
+
+**Single page (synchronous, local file, <5MB):**
+```sh
+# Render page N to PNG first
+cd /tmp && pdftoppm -r 200 -png -f N -l N input.pdf page
+aws textract analyze-document \
+    --document '{"Bytes":"'"$(base64 < /tmp/page-0N.png)"'"}' \
+    --feature-types '["TABLES"]' \
+    --output json > page-N-result.json
+```
+
+**All pages (async via S3, handles full multi-page PDF):**
+```sh
+# Upload PDF to S3, then:
+aws textract start-document-analysis \
+    --document-location '{"S3Object":{"Bucket":"...","Name":"...pdf"}}' \
+    --feature-types '["TABLES"]' \
+    --output json   # returns JobId
+
+aws textract get-document-analysis --job-id <JobId>
+```
+
+**Required IAM permissions:** `textract:AnalyzeDocument` (sync) or
+`textract:StartDocumentAnalysis` + `textract:GetDocumentAnalysis` (async).
+
+**Post-processing notes:**
+- Table cells have a leading `'` artifact from CSV quoting — strip it
+- Multi-option stroke entries (e.g. `KO*N or C*T`) get merged into one cell — split on ` or `
+- `California → /CA*`, `Colorado → /CO*` etc. preserve book phonetic shorthand (C=K) —
+  apply the notation expander (see above) before comparing to canonical strokes
+
+**Worth running on the existing `Phoenix-non-phonetic.pdf`** to check the `phoenix/theory/` files
+already transcribed for corrections. The existing files were transcribed from Tesseract +
+visual review; Textract may catch errors (e.g. `above → /B-V` not `/BV` as transcribed).
 
 # Key open questions
 

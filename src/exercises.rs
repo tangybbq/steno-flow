@@ -1,6 +1,6 @@
 //! Exercise file reader.
 //!
-//! Exercise files live in a directory (e.g. `~/steno/steno-drill/phoenix/`) and contain entries
+//! Exercise files live in a directory (e.g. `phoenix/exercises/`) and contain entries
 //! of the form:
 //!
 //! ```text
