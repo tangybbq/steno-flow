@@ -28,6 +28,7 @@ import config
 from model import StenoModel
 
 MAX_GEN = 128
+CONF_THRESHOLD = 0.8
 
 
 def load_sequences(path: str) -> list[list[int]]:
@@ -76,19 +77,28 @@ def parse_turns(seq: list[int]) -> list[tuple[list[int], list[int]]]:
 
 
 @torch.inference_mode()
-def generate(model: StenoModel, context: list[int], device: torch.device) -> list[int]:
-    """Autoregressively generate output tokens until BOST or MAX_GEN."""
-    ctx    = list(context)
-    output = []
+def generate(
+    model: StenoModel, context: list[int], device: torch.device
+) -> tuple[list[int], list[float]]:
+    """Autoregressively generate output tokens until BOST or MAX_GEN.
+
+    Returns (tokens, confidences) where confidences[i] is the softmax
+    probability of the selected (argmax) token at step i.
+    """
+    ctx         = list(context)
+    output      = []
+    confidences = []
     for _ in range(MAX_GEN):
-        x      = torch.tensor([ctx], dtype=torch.long, device=device)
-        logits = model(x)                          # (1, L, num_tokens)
-        next_t = logits[0, -1, :].argmax().item()
+        x           = torch.tensor([ctx], dtype=torch.long, device=device)
+        logits      = model(x)                          # (1, L, num_tokens)
+        probs       = torch.softmax(logits[0, -1, :], dim=-1)
+        next_t      = probs.argmax().item()
         output.append(next_t)
+        confidences.append(probs[next_t].item())
         ctx.append(next_t)
         if next_t == config.BOST:
             break
-    return output
+    return output, confidences
 
 
 def find_decoder(bpe_path: str) -> list[str] | None:
@@ -117,6 +127,8 @@ def main():
     parser.add_argument("--checkpoint", default=config.checkpoint_path)
     parser.add_argument("--bpe",        default=config.bpe_path)
     parser.add_argument("--count",      type=int, default=5)
+    parser.add_argument("--threshold",  type=float, default=CONF_THRESHOLD,
+                        help="flag predictions whose min per-token confidence is below this")
     args = parser.parse_args()
 
     decoder_cmd = find_decoder(args.bpe)
@@ -143,6 +155,16 @@ def main():
     model.eval()
     print(f"Loaded checkpoint ({cfg})\n")
 
+    threshold = args.threshold
+
+    def conf_tag(confidences: list[float]) -> str:
+        """Return a confidence annotation string for a generated sequence."""
+        if not confidences:
+            return ""
+        min_conf = min(confidences)
+        flag     = " !" if min_conf < threshold else ""
+        return f" [conf: {min_conf:.2f}{flag}]"
+
     def flush_same(same_run: list[int]) -> None:
         if not same_run:
             return
@@ -164,12 +186,20 @@ def main():
         for t_idx, (inp, expected) in enumerate(turns):
             turn_num = t_idx + 1
             context.extend(inp)
-            predicted = generate(model, context, device)
+            predicted, confidences = generate(model, context, device)
             # Teacher-force the ground-truth output into the context.
             context.extend(expected)
 
+            min_conf = min(confidences) if confidences else 1.0
+            low_conf = min_conf < threshold
+
             if predicted == expected:
-                same_run.append(turn_num)
+                if low_conf:
+                    # Correct but uncertain — worth calling out.
+                    flush_same(same_run)
+                    print(f"  turn {turn_num}: (same){conf_tag(confidences)}")
+                else:
+                    same_run.append(turn_num)
                 continue
 
             # This turn differs — flush the accumulated same run, then show the diff.
@@ -177,7 +207,7 @@ def main():
             print(f"  turn {turn_num}:")
             print(f"    input:     {decode_display(inp,       decoder_cmd)}")
             print(f"    expected:  {decode_display(expected,  decoder_cmd)}")
-            print(f"    predicted: {decode_display(predicted, decoder_cmd)}")
+            print(f"    predicted: {decode_display(predicted, decoder_cmd)}{conf_tag(confidences)}")
 
             # If BOST wasn't reached the model is lost — stop this sequence.
             if not predicted or predicted[-1] != config.BOST:
