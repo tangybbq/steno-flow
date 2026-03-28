@@ -141,14 +141,19 @@ The AWS CLI (`aws textract`) supports this natively — no extra tooling needed 
 having credentials configured and `textract:AnalyzeDocument` permission.
 
 **Single page (synchronous, local file, <5MB):**
+
+Use the `phoenix/textract-page.py` script — it handles rendering and the API call:
 ```sh
-# Render page N to PNG first
-cd /tmp && pdftoppm -r 200 -png -f N -l N input.pdf page
-aws textract analyze-document \
-    --document '{"Bytes":"'"$(base64 < /tmp/page-0N.png)"'"}' \
-    --feature-types '["TABLES"]' \
-    --output json > page-N-result.json
+phoenix/textract-page.py Phoenix-non-phonetic.pdf 5 > tmp/page-5-result.json
 ```
+
+All 20 pages of `Phoenix-non-phonetic.pdf` have already been extracted and the results
+are in `phoenix/tmp/page-NN-result.json`. Use `phoenix/extract-tables.py` to convert to CSV.
+
+The script uses `fileb://` to pass the image to the AWS CLI. Do **not** use inline
+base64 (`$(base64 < image.png)`) — at 200 DPI a page is ~2MB and base64-encoded ~2.7MB,
+which exceeds macOS's 1MB `ARG_MAX` limit. The shell silently reports exit code 127
+(indistinguishable from "command not found") when `execve` is rejected for E2BIG.
 
 **All pages (async via S3, handles full multi-page PDF):**
 ```sh

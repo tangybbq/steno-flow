@@ -102,8 +102,9 @@ hurts generalization.
 perfectly) and exclude them from model training data.
 
 **Classification approach**:
-- The Phoenix theory reference lists have been OCR'd and are available in `phoenix/theory/`:
-  mandatories (~95), contractions (~85), briefs (~250), phrases (~150), homonyms (~400 pairs).
+- The Phoenix theory reference lists are in `phoenix/theory/` (Tesseract OCR + manual review,
+  partially reconciled against Textract — see 1e): mandatories (~95), contractions (~85),
+  briefs (~250), phrases (~150), homonyms (~400 pairs — being hand-entered via exercise tool).
   These are the seed set for the exception dictionary.
 - The exception list is ~1,000–1,500 strokes total — larger than originally estimated, but
   still very manageable for an NFA-based lookup.
@@ -126,22 +127,31 @@ perfectly) and exclude them from model training data.
 
 ### 1e: Additional theory reference scanning
 
-The Phoenix theory book contains further sections not yet digitized that are relevant to
-corpus expansion and model training:
+All 20 pages of `phoenix/Phoenix-non-phonetic.pdf` have been submitted to AWS Textract
+(synchronous, TABLES mode). Results are in `phoenix/tmp/page-NN-result.json`. The
+`phoenix/extract-tables.py` script converts a result JSON to CSV.
 
-- **Theory summary section** (earlier in the book): explains the phonetic rules themselves —
-  what makes an entry "regular." Useful for validating the phonetic/exception classification
-  and understanding edge cases. Scan and OCR.
+**Sections covered by the non-phonetic PDF** (pages confirmed by inspection):
+- Pages 1–3: Mandatories — Textract quality good; reconciled against `phoenix/theory/mandatories.md`;
+  one error corrected (`eye`: was `/Y-`, should be `/YI`). The pre-existing files used Tesseract
+  + manual review and are mostly accurate.
+- Pages 5–8: Briefs — not yet reconciled
+- Pages 9–10: Phrases — not yet reconciled
+- Page 4: Contractions — Textract returned 0 rows (layout issue); not yet reconciled
+- Pages 11–17: Homonyms — Textract stroke notation is ambiguous (mixed phonetic/canonical,
+  no leading `/`), book contains errors (e.g. `eight` written as `AIGT` in book but correct
+  canonical stroke is `A*EUGT`). **Decision: hand-enter homonyms using the exercise tool**
+  rather than relying on Textract. Page 12 (a–br) is done.
+- Page 18: Months/days/states — not yet reconciled
+- Pages 19–20: Punctuation — not yet reconciled
 
-- **37-page word list**: complete words with their canonical strokes. Unlike the RTF
-  dictionary (which is NFA-decomposed and context-dependent), this list gives clean
-  word→stroke pairs — potentially better training signal. Assess OCR feasibility on a
-  few pages; if quality is sufficient, convert to a structured table.
-
-- **Number systems**: two approaches — number-bar (digits with the number bar) and a
-  rule-based system. The rule-based system is reportedly regular and may be directly
-  learnable by the model rather than requiring explicit exception entries. Scan and
-  assess whether to include in model training or handle as rules.
+**Still not digitized** (from a separate physical book section):
+- **Theory summary section**: explains the phonetic rules themselves — what makes an entry
+  "regular." Useful for validating the phonetic/exception classification. Scan and OCR.
+- **37-page word list**: complete words with canonical strokes; cleaner training signal than
+  the RTF dictionary. Assess OCR feasibility on a few pages first.
+- **Number systems**: number-bar and rule-based. Assess whether model can learn the
+  rule-based system directly vs. encoding as explicit rules.
 
 ### 1f: Corpus statistics
 - Distribution of stroke sequence lengths (strokes per entry)

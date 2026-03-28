@@ -8,4 +8,5 @@ dependencies = [
     "einops>=0.8.0",
     "numpy>=2.0.0",
     "mamba-ssm; sys_platform == 'linux'",
+    "boto3>=1.34",
 ]
